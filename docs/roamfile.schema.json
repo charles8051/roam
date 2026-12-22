@@ -63,7 +63,7 @@
           "type": "string"
         },
         "workspace": {
-          "description": "Workspace root for source/build roles. Target hosts ignore this field. Defaults to the roamfile's own directory for a host used as 'source', and to ~/.roam/src/<project> for any other host.",
+          "description": "Workspace root for source/build roles. Target hosts ignore this field. Defaults to the roamfile's own directory for a host used as 'source', and to ~/.roam/src/<project>-<hash>, one per checkout, for any other host.",
           "type": "string"
         },
         "os": {

@@ -191,7 +191,7 @@ row into §5.
 | host body | empty is legal; `ssh:` already falls back to the host key, and `user`/`port`/`identity-file` to `ssh -G` |
 | `hosts` | omit entirely — the reserved `local` host is implicit (§1) |
 | `build`, `target` | `local` (§1) |
-| `workspace` | the roamfile directory for `local`; `~/.roam/src/<project>` for a remote build host |
+| `workspace` | the roamfile directory for `local`; `~/.roam/src/<project>-<hash>` for a remote build host, one per checkout |
 | `publish` | `{rid: <target os>-<controller arch>, self-contained: true, configuration: Release}` (§6) |
 | `publish.rid` | same, inside an explicit `publish:` block. `configuration` is *not* defaulted there — an explicit block that omits it keeps dotnet's default, so no existing profile changes what it builds |
 | `launch-profile` | the first profile in `launchSettings.json`; no launch profile when the file is absent, rather than today's hard error at [`ProjectMetadataResolver.cs:161`](../../src/Roam/ProjectMetadataResolver.cs:161) |

@@ -57,7 +57,8 @@ public static class MetadataDiffSyncEngine
         bool flattenPublish,
         string? gitHead,
         CancellationToken cancellationToken,
-        IReadOnlyList<RemoteFileEntry>? sourceFiles = null)
+        IReadOnlyList<RemoteFileEntry>? sourceFiles = null,
+        Action<SyncManifest>? beforeTransfer = null)
     {
         var currentFiles = (sourceFiles ?? Directory.GetFiles(sourceRoot, "*", SearchOption.AllDirectories)
             .Select(path => new RemoteFileEntry(
@@ -112,12 +113,6 @@ public static class MetadataDiffSyncEngine
         });
         var remoteEntries = remoteFiles.ToDictionary(x => x.RelativePath, x => x, StringComparer.Ordinal);
 
-        foreach (var stale in stalePaths)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            await target.DeleteFileAsync(CombineRemotePath(destinationRoot, stale), cancellationToken);
-        }
-
         var uploads = new List<SyncFileUpload>();
         foreach (var file in currentFiles)
         {
@@ -132,6 +127,42 @@ public static class MetadataDiffSyncEngine
                 file.RelativePath,
                 CombineRemotePath(destinationRoot, file.RelativePath),
                 file.LastWriteTimeUtc));
+        }
+
+        SyncManifest Manifest(IEnumerable<ManifestEntry> entries) => new(
+            ManifestSchemaVersion,
+            profileName,
+            sourceHost,
+            buildHost,
+            targetHost,
+            workspace,
+            deployPath,
+            flattenPublish,
+            gitHead,
+            DateTimeOffset.UtcNow.ToString("O"),
+            entries.ToArray());
+
+        ManifestEntry Entry(RemoteFileEntry file, string? hash) => new(
+            file.RelativePath,
+            file.Size,
+            file.LastWriteTimeUtc.ToUnixTimeMilliseconds() / 1000d,
+            hash);
+
+        // Describes the destination while it is being changed: every path it may hold is still
+        // owned, and anything about to change has no hash. If the sync dies partway, the next one
+        // re-sends those files and still removes the stale ones.
+        if (beforeTransfer is not null && (uploads.Count > 0 || stalePaths.Length > 0))
+        {
+            var changing = uploads.Select(upload => upload.RelativePath).ToHashSet(StringComparer.Ordinal);
+            beforeTransfer(Manifest(currentFiles
+                .Select(file => Entry(file, changing.Contains(file.RelativePath) ? null : localHashes[file.RelativePath]))
+                .Concat(stalePaths.Select(path => new ManifestEntry(path, 0, 0)))));
+        }
+
+        foreach (var stale in stalePaths)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await target.DeleteFileAsync(CombineRemotePath(destinationRoot, stale), cancellationToken);
         }
 
         if (uploads.Count > 0)
@@ -154,22 +185,7 @@ public static class MetadataDiffSyncEngine
             });
         }
 
-        return new SyncManifest(
-            ManifestSchemaVersion,
-            profileName,
-            sourceHost,
-            buildHost,
-            targetHost,
-            workspace,
-            deployPath,
-            flattenPublish,
-            gitHead,
-            DateTimeOffset.UtcNow.ToString("O"),
-            currentFiles.Select(file => new ManifestEntry(
-                file.RelativePath,
-                file.Size,
-                file.LastWriteTimeUtc.ToUnixTimeMilliseconds() / 1000d,
-                localHashes[file.RelativePath])).ToArray());
+        return Manifest(currentFiles.Select(file => Entry(file, localHashes[file.RelativePath])));
     }
 
     // Skip a file only when its bytes match the last synced bytes (manifest hash equality). The
@@ -254,16 +270,23 @@ public sealed class LocalSyncTarget : ISyncTarget
     }
 }
 
-public sealed class SftpSyncTarget : ISyncTarget
+public sealed class SftpSyncTarget : ISyncTarget, IRemoteTextStore
 {
     private readonly SftpClient _client;
     private readonly string _hostName;
     private readonly bool _windowsPaths;
     private readonly IRemoteCommandRunner? _remoteRunner;
     private readonly bool _useArchive;
+    private readonly bool _buildWorkspace;
 
-    public SftpSyncTarget(HostResolution host, IRemoteCommandRunner? remoteRunner = null, bool useArchive = false)
+    // `buildWorkspace` marks a destination MSBuild will compile in. Uploaded files then take the
+    // remote host's clock instead of the source file's mtime. MSBuild skips a project whose inputs
+    // are older than its outputs, and a changed file can carry an mtime older than the last build
+    // (saved while that build ran, a slower local clock, a restored file). Preserving it there
+    // publishes the previous binary and reports success.
+    public SftpSyncTarget(HostResolution host, IRemoteCommandRunner? remoteRunner = null, bool useArchive = false, bool buildWorkspace = false)
     {
+        _buildWorkspace = buildWorkspace;
         _hostName = host.Name;
         _windowsPaths = string.Equals(host.Os, "windows", StringComparison.OrdinalIgnoreCase);
         _remoteRunner = remoteRunner;
@@ -340,10 +363,39 @@ public sealed class SftpSyncTarget : ISyncTarget
             _client.ChangePermissions(normalizedDestination, uploadMode.Value);
         }
 
-        _client.SetLastWriteTimeUtc(normalizedDestination, lastWriteTimeUtc.UtcDateTime);
+        if (!_buildWorkspace)
+        {
+            _client.SetLastWriteTimeUtc(normalizedDestination, lastWriteTimeUtc.UtcDateTime);
+        }
 
         return Task.CompletedTask;
     }
+
+    public bool Exists(string path) => _client.Exists(NormalizePath(path));
+
+    public string? ReadText(string path)
+    {
+        var normalized = NormalizePath(path);
+        return _client.Exists(normalized) ? _client.ReadAllText(normalized) : null;
+    }
+
+    // Written beside the destination and renamed over it, so a dropped connection leaves the
+    // previous file rather than half of the new one.
+    public void WriteText(string path, string content)
+    {
+        var normalized = NormalizePath(path);
+        EnsureDirectory(GetDirectoryName(normalized));
+        var temporary = normalized + ".tmp";
+        using (var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(content)))
+        {
+            _client.UploadFile(input, temporary, canOverride: true);
+        }
+
+        _client.RenameFile(temporary, normalized, isPosix: true);
+    }
+
+    public void DownloadDirectory(string remoteRoot, string localRoot, CancellationToken cancellationToken)
+        => SftpDirectoryDownloader.DownloadRecursive(_client, NormalizePath(remoteRoot), localRoot, cancellationToken);
 
     public async Task UploadManyAsync(IReadOnlyList<SyncFileUpload> uploads, string destinationRoot, CancellationToken cancellationToken)
     {
@@ -552,6 +604,13 @@ public sealed class SftpSyncTarget : ISyncTarget
                 continue;
             }
 
+            // The repository roam copies into a build workspace is not synced source, and listing
+            // its object store costs a round-trip per directory.
+            if (_buildWorkspace && relativeDirectory.Length == 0 && entry.Name == ".git")
+            {
+                continue;
+            }
+
             var relativePath = string.IsNullOrEmpty(relativeDirectory) ? entry.Name : relativeDirectory + "/" + entry.Name;
             if (entry.IsDirectory)
             {
@@ -719,16 +778,7 @@ public static class SftpUploadPermissions
 
 public static class SftpDirectoryDownloader
 {
-    public static Task DownloadDirectoryAsync(HostResolution host, string remoteRoot, string localRoot, CancellationToken cancellationToken)
-    {
-        using var client = new SftpClient(SshNetConnectionInfoFactory.Create(host));
-        client.Connect();
-        var normalizedRoot = remoteRoot.Replace('\\', '/');
-        DownloadRecursive(client, normalizedRoot, localRoot, cancellationToken);
-        return Task.CompletedTask;
-    }
-
-    private static void DownloadRecursive(SftpClient client, string remoteDirectory, string localDirectory, CancellationToken cancellationToken)
+    internal static void DownloadRecursive(SftpClient client, string remoteDirectory, string localDirectory, CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(localDirectory);
         foreach (var entry in client.ListDirectory(remoteDirectory))

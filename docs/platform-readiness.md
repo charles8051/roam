@@ -100,7 +100,8 @@ Design intent lives in [`design.md`](design.md), [`implementation-contract.md`](
 | Linux local | Linux remote | Windows remote | P0 | v0 for target deploy | Medium |
 | Linux local | Linux remote | Linux ARM remote | P1 | v0 if publish RID/toolchain configured | Low |
 | Windows local | Windows local | Windows remote | P1 | v0 spike (interactive-session ceremony required for GUI targets) | Medium — live GUI-app deploys verified |
-| Windows local | Linux remote | Windows/Linux | P2 | undecided | Unknown |
+| Windows local | Linux remote | Windows local | P1 | supported | Medium: live runs cover cold, warm and edited builds, shared and concurrent workspaces, .NET 10 and 11 |
+| Windows local | Linux remote | Windows/Linux remote | P2 | undecided | Unknown |
 | macOS local | macOS/Linux | macOS/Linux | P2 | intended eventually | Unknown |
 
 ## Release gates before claiming broad usability

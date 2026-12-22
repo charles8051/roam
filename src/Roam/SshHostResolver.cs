@@ -26,7 +26,7 @@ public sealed class SshHostResolver
             }
             else if (string.IsNullOrWhiteSpace(spec.Ssh) || string.IsNullOrWhiteSpace(spec.User))
             {
-                throw new RoamException(ExitCode.Preflight, "preflight", hostName, $"ssh -G {target} failed: {FirstMeaningfulLine(result.StdErr) ?? FirstMeaningfulLine(result.StdOut) ?? "resolution failed"}");
+                throw new RoamException(ExitCode.Preflight, "preflight", hostName, $"ssh -G {target} failed: {SshOutputLines.FirstMeaningful(result.StdErr, result.StdOut) ?? "resolution failed"}");
             }
         }
         else if (string.IsNullOrWhiteSpace(spec.Ssh) || string.IsNullOrWhiteSpace(spec.User))
@@ -58,6 +58,17 @@ public sealed class SshHostResolver
     // via pwsh, which mis-parses bash's nested-quote (`'"'"'`) escaping and mangled env-prefixed /
     // detached commands.
     public IReadOnlyList<string> BuildSshArgs(HostResolution host, string remoteCommand)
+        =>
+        [
+            .. BuildSshOptions(host),
+            $"{host.User}@{host.SshHost}",
+            string.Equals(host.Os, "windows", StringComparison.OrdinalIgnoreCase)
+                ? BuildWindowsRemoteCommand(remoteCommand)
+                : remoteCommand,
+        ];
+
+    // The connection options alone, for tools that run ssh themselves and supply their own host.
+    public IReadOnlyList<string> BuildSshOptions(HostResolution host)
     {
         var args = new List<string>
         {
@@ -77,10 +88,6 @@ public sealed class SshHostResolver
             args.Add(host.ProxyJump!);
         }
 
-        args.Add($"{host.User}@{host.SshHost}");
-        args.Add(string.Equals(host.Os, "windows", StringComparison.OrdinalIgnoreCase)
-            ? BuildWindowsRemoteCommand(remoteCommand)
-            : remoteCommand);
         return args;
     }
 

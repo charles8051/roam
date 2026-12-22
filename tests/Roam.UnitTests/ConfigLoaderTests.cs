@@ -385,7 +385,7 @@ public sealed class ConfigLoaderTests
         Assert.Equal("laptop", profile.Build);
         Assert.Equal("~/.roam/apps/EdgeWorker", profile.Deploy.Path);
         Assert.Equal(temp.Replace('\\', '/'), roamfile.Hosts["laptop"].Workspace);
-        Assert.Equal("~/.roam/src/EdgeWorker", roamfile.Hosts["edge"].Workspace);
+        Assert.Equal(RemotePaths.DefaultBuildWorkspace("EdgeWorker", Environment.MachineName, temp), roamfile.Hosts["edge"].Workspace);
     }
 
     // With more than one host and no `source`, roam cannot know which machine it is running on.

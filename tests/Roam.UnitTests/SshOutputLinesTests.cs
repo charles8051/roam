@@ -120,6 +120,27 @@ public sealed class SshOutputLinesTests
         Assert.Equal(PseudoTerminalWarning, SshOutputLines.BestError(stderr));
     }
 
+    // dotnet writes compile errors to stdout. ssh noise on stderr must not hide them.
+    [Fact]
+    public void TwoStreams_NoiseOnStdErrDoesNotHideTheErrorOnStdOut()
+    {
+        const string CompileError = "Marker.cs(2,58): error CS1010: Newline in constant";
+        var stdout = $"  Determining projects to restore...\n{CompileError}\n    1 Error(s)";
+
+        Assert.Equal(CompileError, SshOutputLines.BestError(IdentityWarning, stdout));
+        Assert.Equal(CompileError, SshOutputLines.BestError($"{IdentityWarning}\nsome banner", stdout));
+        Assert.Equal("Determining projects to restore...", SshOutputLines.FirstMeaningful(IdentityWarning, stdout));
+    }
+
+    [Fact]
+    public void TwoStreams_PreferStdErrAndFallBackToNoise()
+    {
+        Assert.Equal(RealError, SshOutputLines.BestError(RealError, "error: other"));
+        Assert.Equal(IdentityWarning, SshOutputLines.BestError(IdentityWarning, ""));
+        Assert.Equal(IdentityWarning, SshOutputLines.FirstMeaningful(IdentityWarning, null));
+        Assert.Null(SshOutputLines.BestError(null, null));
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("   ")]
