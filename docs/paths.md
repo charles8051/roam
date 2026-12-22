@@ -308,6 +308,12 @@ source-as-target case, like the Avalonia laptop workflow) is the
 source tree and wants the artifact to land in its MSBuild-native
 location.
 
+The two modes send different directories. `flatten-publish: true` sends
+the contents of `publish/`; `false` sends the contents of its parent. A
+remote build is downloaded first, into a `publish/` directory inside a
+temporary one made for that run, so the parent holds nothing else and the
+target path is the same on every run.
+
 ### Stale-file cleanup in v0, richer deploys later
 
 When the publish output changes shape — a DLL gets renamed, an

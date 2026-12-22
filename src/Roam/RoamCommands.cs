@@ -1335,9 +1335,11 @@ public sealed class RoamCommands
 
     private async Task<ArtifactSyncResult> SyncArtifactsAsync(string profileName, ResolvedProjectPaths paths, ResolvedPublishSettings publishSettings, HostResolution buildHost, HostResolution targetHost, DeploySpec deploy, StateStore state, string? workspaceRevision, CancellationToken cancellationToken)
     {
-        var localPublishRoot = buildHost.IsLocal
-            ? Path.GetFullPath(publishSettings.PublishDirectory, paths.ProjectDirectory)
+        using var staging = buildHost.IsLocal
+            ? null
             : MaterializeRemotePublish(buildHost, publishSettings, paths, workspaceRevision, cancellationToken);
+        var localPublishRoot = staging?.PublishDirectory
+            ?? Path.GetFullPath(publishSettings.PublishDirectory, paths.ProjectDirectory);
 
         RoamLog.Event("sync.artifacts.roots", "artifact sync roots resolved", new Dictionary<string, object?>
         {
@@ -1351,9 +1353,7 @@ public sealed class RoamCommands
 
         try
         {
-            var sourceRoot = deploy.FlattenPublish
-                ? localPublishRoot
-                : Directory.GetParent(localPublishRoot)?.FullName ?? localPublishRoot;
+            var sourceRoot = RemotePublishStaging.SourceRoot(localPublishRoot, deploy.FlattenPublish);
 
             var remoteBasePath = deploy.FlattenPublish
                 ? deploy.Path
@@ -1379,7 +1379,7 @@ public sealed class RoamCommands
                 cancellationToken);
 
             // Scan managed-assembly provenance while the publish payload is still on disk (a remote-
-            // build temp dir is deleted in the finally below). Reuses the content hashes the sync
+            // build staging directory is deleted when this method returns). Reuses the content hashes the sync
             // manifest just computed; never throws past here (a metadata read failure yields no row).
             var provenance = DeployProvenance.Scan(
                 manifest.Entries,
@@ -1398,26 +1398,18 @@ public sealed class RoamCommands
         {
             throw new RoamException(ExitCode.Sync, "sync-artifacts", targetHost.Name, ex.Message);
         }
-        finally
-        {
-            if (!buildHost.IsLocal && Directory.Exists(localPublishRoot))
-            {
-                Directory.Delete(localPublishRoot, true);
-            }
-        }
     }
 
-    private static string MaterializeRemotePublish(HostResolution buildHost, ResolvedPublishSettings publishSettings, ResolvedProjectPaths paths, string? workspaceRevision, CancellationToken cancellationToken)
+    private static RemotePublishStaging MaterializeRemotePublish(HostResolution buildHost, ResolvedPublishSettings publishSettings, ResolvedProjectPaths paths, string? workspaceRevision, CancellationToken cancellationToken)
     {
         var projectDirectoryRelative = Path.GetRelativePath(paths.WorkspaceRoot, paths.ProjectDirectory).Replace('\\', '/');
         var remotePublishRoot = CombineUnixPath(buildHost.Workspace!, CombineUnixPath(projectDirectoryRelative, publishSettings.PublishDirectory.TrimEnd('/')));
-        var localTempRoot = Path.Combine(Path.GetTempPath(), $"roam-publish-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(localTempRoot);
+        var staging = RemotePublishStaging.Create(Path.GetTempPath());
 
         try
         {
             using var workspace = new SftpSyncTarget(buildHost, buildWorkspace: true);
-            workspace.DownloadDirectory(remotePublishRoot, localTempRoot, cancellationToken);
+            workspace.DownloadDirectory(remotePublishRoot, staging.PublishDirectory, cancellationToken);
 
             // Checked after the download, so it covers everything since sync-source. Another run that
             // synced different source in between may have been compiled instead of this one.
@@ -1427,11 +1419,11 @@ public sealed class RoamCommands
                 throw new RoamException(ExitCode.Sync, "sync-artifacts", buildHost.Name, $"another roam run changed workspace '{buildHost.Workspace}' on {buildHost.Name} during this build, so its output was discarded; run again, or give each checkout its own 'workspace:'");
             }
 
-            return localTempRoot;
+            return staging;
         }
         catch (Exception ex)
         {
-            Directory.Delete(localTempRoot, true);
+            staging.Dispose();
             throw ex is RoamException or OperationCanceledException
                 ? ex
                 : new RoamException(ExitCode.Sync, "sync-artifacts", buildHost.Name, ex.Message);
