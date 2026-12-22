@@ -110,9 +110,10 @@ public sealed class RoamCommands
 
         var targetResolution = await _ssh.ResolveAsync(context.Profile.Target, context.Roamfile.Hosts[context.Profile.Target], isLocal: context.Profile.Target == context.Profile.Source, cancellationToken);
         var buildResolution = await _ssh.ResolveAsync(context.Profile.Build, context.Roamfile.Hosts[context.Profile.Build], isLocal: context.Profile.Build == context.Profile.Source, cancellationToken);
+        buildResolution = await ExpandWorkspaceAsync(buildResolution, cancellationToken);
         var remoteProjectDirectory = CombineUnixPath(buildResolution.Workspace ?? context.ProjectPaths.WorkspaceRoot, Path.GetRelativePath(context.ProjectPaths.WorkspaceRoot, context.ProjectPaths.ProjectDirectory).Replace('\\', '/'));
         var launchPath = outputPath is null ? Path.Combine(context.ProjectPaths.WorkspaceRoot, ".vscode", "launch.json") : Path.GetFullPath(outputPath, Directory.GetCurrentDirectory());
-        await DebuggerEmitter.EmitAsync(launchPath, profileName, context.ProjectPaths.WorkspaceRoot, context.ProjectPaths.ProjectDirectory, remoteProjectDirectory, targetResolution, context.Profile.Debug, cancellationToken);
+        await DebuggerEmitter.EmitAsync(launchPath, profileName, context.ProjectPaths.WorkspaceRoot, context.ProjectPaths.ProjectDirectory, remoteProjectDirectory, targetResolution, context.Profile.Debug, cancellationToken, remoteBuild: !buildResolution.IsLocal);
         Console.WriteLine($"Wrote {launchPath}");
         return new CommandOutcome(ExitCode.Ok);
     }
@@ -129,6 +130,7 @@ public sealed class RoamCommands
         var profile = context.Profile;
 
         var targetHost = await _ssh.ResolveAsync(profile.Target, context.Roamfile.Hosts[profile.Target], isLocal: profile.Target == profile.Source, cancellationToken);
+        profile = await ExpandDeployPathAsync(profile, targetHost, cancellationToken);
 
         int? traceSeconds = null;
         if (traceValue is not null)
@@ -270,6 +272,9 @@ public sealed class RoamCommands
         var buildHost = await _ssh.ResolveAsync(profile.Build, context.Roamfile.Hosts[profile.Build], isLocal: profile.Build == profile.Source, cancellationToken);
         var targetHost = await _ssh.ResolveAsync(profile.Target, context.Roamfile.Hosts[profile.Target], isLocal: profile.Target == profile.Source, cancellationToken);
 
+        buildHost = await ExpandWorkspaceAsync(buildHost, cancellationToken);
+        profile = await ExpandDeployPathAsync(profile, targetHost, cancellationToken);
+
         var launchProfile = ProjectMetadataResolver.LoadLaunchProfile(context.ProjectPaths, profile.LaunchProfile);
         var publishSettings = ProjectMetadataResolver.ResolvePublishSettings(context.ProjectPaths, profileName, profile);
 
@@ -287,6 +292,10 @@ public sealed class RoamCommands
         // "of 4" rather than "4 of 6" followed by a silent stop.
         var totalSteps = syncOnly ? 4 : 6;
 
+        // Names the state of the build workspace this run compiles; null when the build is local.
+        string? workspaceRevision = null;
+        RemoteWorkspaceLock? workspaceLock = null;
+
         try
         {
             if (buildHost.IsLocal)
@@ -298,8 +307,14 @@ public sealed class RoamCommands
             else
             {
                 RoamLog.Event("step.start", "sync-source starting", new Dictionary<string, object?> { ["step"] = "sync-source", ["host"] = buildHost.Name });
+                workspaceLock = await RemoteWorkspaceLock.AcquireAsync(
+                    _ssh,
+                    buildHost,
+                    onWaiting: () => Console.Error.WriteLine($"  waiting: another roam run is using '{buildHost.Workspace}' on {buildHost.Name}"),
+                    cancellationToken);
                 var syncStopwatch = Stopwatch.StartNew();
                 var sourceManifest = await SyncSourceAsync(profileName, context.ProjectPaths, buildHost, state, cancellationToken);
+                workspaceRevision = sourceManifest.Revision;
                 syncStopwatch.Stop();
                 // Saved only on the sync success path; a failed sync throws past here so the manifest
                 // is never advanced (see docs/state.md, "Partial failure semantics").
@@ -334,8 +349,14 @@ public sealed class RoamCommands
 
             var artifactStopwatch = Stopwatch.StartNew();
             RoamLog.Event("step.start", "sync-artifacts starting", new Dictionary<string, object?> { ["step"] = "sync-artifacts", ["host"] = targetHost.Name });
-            var artifactResult = await SyncArtifactsAsync(profileName, context.ProjectPaths, publishSettings, buildHost, targetHost, profile.Deploy, state, cancellationToken);
+            var artifactResult = await SyncArtifactsAsync(profileName, context.ProjectPaths, publishSettings, buildHost, targetHost, profile.Deploy, state, workspaceRevision, cancellationToken);
             artifactStopwatch.Stop();
+            if (workspaceLock is not null)
+            {
+                // The build output is here now, and start/run/ready can take as long as the app does.
+                await workspaceLock.DisposeAsync();
+            }
+
             // Saved only on the sync success path; a failed sync throws past here so the prior
             // manifest stays the deletion-ownership baseline and the next run re-diffs and converges
             // (see docs/state.md, "Partial failure semantics").
@@ -399,6 +420,13 @@ public sealed class RoamCommands
             state.SaveRunSummary(profileName, new RunSummary(1, profileName, started.ToString("O"), DateTimeOffset.UtcNow.ToString("O"), (int)ex.ExitCode, ex.Step, ex.Host, GetVersion(), steps));
             throw;
         }
+        finally
+        {
+            if (workspaceLock is not null)
+            {
+                await workspaceLock.DisposeAsync();
+            }
+        }
     }
 
     public async Task<CommandOutcome> RunUninstallAsync(CliOptions cli, string profileName, bool keepManifest, bool dryRun, CancellationToken cancellationToken)
@@ -413,8 +441,10 @@ public sealed class RoamCommands
             isLocal: context.Profile.Target == context.Profile.Source,
             cancellationToken);
 
-        var hasCustom = !string.IsNullOrWhiteSpace(context.Profile.Deploy.Uninstall);
-        var plan = BuildUninstallPlan(profileName, context.Profile, targetHost, hasCustom);
+        var profile = await ExpandDeployPathAsync(context.Profile, targetHost, cancellationToken);
+
+        var hasCustom = !string.IsNullOrWhiteSpace(profile.Deploy.Uninstall);
+        var plan = BuildUninstallPlan(profileName, profile, targetHost, hasCustom);
 
         RoamLog.Event("uninstall.plan", "uninstall plan resolved", new Dictionary<string, object?>
         {
@@ -428,7 +458,7 @@ public sealed class RoamCommands
 
         if (!hasCustom && !cli.Quiet)
         {
-            Console.Error.WriteLine($"  warning: profile '{profileName}' has no deploy.uninstall block; falling back to stop + remove '{context.Profile.Deploy.Path}' + wipe manifest. Set deploy.uninstall explicitly for tear-down of services, scheduled tasks, firewall rules, etc.");
+            Console.Error.WriteLine($"  warning: profile '{profileName}' has no deploy.uninstall block; falling back to stop + remove '{profile.Deploy.Path}' + wipe manifest. Set deploy.uninstall explicitly for tear-down of services, scheduled tasks, firewall rules, etc.");
         }
 
         if (dryRun)
@@ -574,7 +604,7 @@ public sealed class RoamCommands
 
         if (result.ExitCode != 0)
         {
-            var detail = BestErrorLine(result.StdErr) ?? BestErrorLine(result.StdOut) ?? "uninstall command failed";
+            var detail = SshOutputLines.BestError(result.StdErr, result.StdOut) ?? "uninstall command failed";
             throw new RoamException(ExitCode.Deploy, "uninstall", targetHost.Name, $"uninstall step '{label}' failed: {detail}");
         }
     }
@@ -819,7 +849,7 @@ public sealed class RoamCommands
 
         if (result.ExitCode != 0)
         {
-            var detail = FirstMeaningfulLine(result.StdErr) ?? FirstMeaningfulLine(result.StdOut) ?? $"exit={result.ExitCode}";
+            var detail = SshOutputLines.FirstMeaningful(result.StdErr, result.StdOut) ?? $"exit={result.ExitCode}";
             throw new RoamException(ExitCode.Preflight, "preflight", targetHost.Name, $"deploy path '{deployPath}' on {targetHost.Name} is not writable by user '{targetHost.User}' ({detail})");
         }
     }
@@ -867,41 +897,93 @@ public sealed class RoamCommands
         }
     }
 
+    // Remote build hosts only; a local build compiles the checkout in place.
     private async Task<SyncManifest> SyncSourceAsync(string profileName, ResolvedProjectPaths paths, HostResolution buildHost, StateStore state, CancellationToken cancellationToken)
     {
         var trackedFiles = await GetTrackedFilesAsync(paths.WorkspaceRoot, cancellationToken);
-        var gitHead = (await ProcessRunner.RunBashAsync($"cd {ProcessRunner.ShellQuote(paths.WorkspaceRoot)} && git rev-parse HEAD", cancellationToken: cancellationToken)).StdOut.Trim();
-
-        using ISyncTarget target = buildHost.IsLocal
-            ? new LocalSyncTarget()
-            : new SftpSyncTarget(buildHost);
+        await WarnAboutUntrackedFilesAsync(paths.WorkspaceRoot, buildHost, cancellationToken);
+        var git = await GitMetadataMirror.ReadAsync(paths.WorkspaceRoot, cancellationToken);
+        var workspace = buildHost.Workspace!;
 
         try
         {
-            return await MetadataDiffSyncEngine.SyncAsync(
+            using var target = new SftpSyncTarget(buildHost, buildWorkspace: true);
+            var store = new SourceWorkspaceManifestStore(target, workspace);
+            var recorded = store.Load();
+            var revision = Guid.NewGuid().ToString("N");
+            var transferred = false;
+
+            var manifest = await MetadataDiffSyncEngine.SyncAsync(
                 profileName,
                 paths.WorkspaceRoot,
-                buildHost.Workspace!,
-                state.LoadSourceManifest(profileName),
+                workspace,
+                SourceWorkspacePlan.Baseline(recorded, state.LoadSourceManifest(profileName), buildHost.Name, workspace),
                 target,
                 profileName,
                 buildHost.Name,
                 null,
-                buildHost.Workspace,
+                workspace,
                 null,
                 false,
-                gitHead,
+                git?.Head,
                 cancellationToken,
-                trackedFiles);
+                trackedFiles,
+                beforeTransfer: pending =>
+                {
+                    transferred = true;
+                    store.Save(pending with { Revision = revision });
+                });
+
+            var gitFingerprint = await MirrorGitMetadataAsync(paths.WorkspaceRoot, buildHost, git, recorded, target, cancellationToken);
+
+            // Nothing changed: the workspace keeps its revision, so a concurrent run of the same
+            // source is not mistaken for interference.
+            if (!transferred && recorded?.Revision is not null && recorded.GitMetadata == gitFingerprint)
+            {
+                return manifest with { Revision = recorded.Revision, GitMetadata = gitFingerprint };
+            }
+
+            manifest = manifest with { Revision = revision, GitMetadata = gitFingerprint };
+            store.Save(manifest);
+            return manifest;
         }
-        catch (RoamException)
-        {
-            throw;
-        }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not RoamException and not OperationCanceledException)
         {
             throw new RoamException(ExitCode.Sync, "sync-source", buildHost.Name, ex.Message);
         }
+    }
+
+    // Returns the fingerprint to record, or null when the build host has no usable git metadata, in
+    // which case the next run tries again.
+    private async Task<string?> MirrorGitMetadataAsync(string workspaceRoot, HostResolution buildHost, GitMetadata? git, SyncManifest? recorded, SftpSyncTarget target, CancellationToken cancellationToken)
+    {
+        if (IsWindowsHost(buildHost))
+        {
+            return null;
+        }
+
+        string? problem;
+        if (git is null)
+        {
+            problem = "the roamfile is not at the root of a git repository with a commit";
+        }
+        else
+        {
+            var fingerprint = git.Fingerprint();
+            if (recorded?.GitMetadata == fingerprint && target.Exists($"{buildHost.Workspace!.TrimEnd('/')}/.git/HEAD"))
+            {
+                return fingerprint;
+            }
+
+            problem = await new GitMetadataMirror(_ssh).PushAsync(workspaceRoot, buildHost, git, cancellationToken);
+            if (problem is null)
+            {
+                return fingerprint;
+            }
+        }
+
+        Console.Error.WriteLine($"  warning: git history was not copied to {buildHost.Name}: {problem}. Versions taken from git tags will be wrong in this build.");
+        return null;
     }
 
     // Decides whether the publish step can be skipped on this run and, if not, executes the
@@ -1035,7 +1117,7 @@ public sealed class RoamCommands
 
         if (result.ExitCode != 0)
         {
-            var detail = BestErrorLine(result.StdErr) ?? BestErrorLine(result.StdOut) ?? "dotnet publish failed";
+            var detail = SshOutputLines.BestError(result.StdErr, result.StdOut) ?? "dotnet publish failed";
             throw new RoamException(ExitCode.Publish, "publish", buildHost.Name, detail);
         }
     }
@@ -1081,7 +1163,7 @@ public sealed class RoamCommands
 
         if (result.ExitCode != 0)
         {
-            var detail = BestErrorLine(result.StdErr) ?? BestErrorLine(result.StdOut) ?? "stop command failed";
+            var detail = SshOutputLines.BestError(result.StdErr, result.StdOut) ?? "stop command failed";
             throw new RoamException(ExitCode.Deploy, "stop", targetHost.Name, detail);
         }
 
@@ -1135,7 +1217,7 @@ public sealed class RoamCommands
 
         if (result.ExitCode != 0)
         {
-            var detail = BestErrorLine(result.StdErr) ?? BestErrorLine(result.StdOut) ?? "start command failed";
+            var detail = SshOutputLines.BestError(result.StdErr, result.StdOut) ?? "start command failed";
             throw new RoamException(ExitCode.Deploy, "start", targetHost.Name, detail);
         }
     }
@@ -1184,7 +1266,7 @@ public sealed class RoamCommands
 
         if (!profile.Run.SuccessExitCodes.Contains(result.ExitCode))
         {
-            var detail = BestErrorLine(result.StdErr) ?? BestErrorLine(result.StdOut) ?? $"exit={result.ExitCode}";
+            var detail = SshOutputLines.BestError(result.StdErr, result.StdOut) ?? $"exit={result.ExitCode}";
             throw new RoamException(ExitCode.Deploy, "run", targetHost.Name, $"one-shot command failed with exit={result.ExitCode}: {detail}");
         }
 
@@ -1251,11 +1333,11 @@ public sealed class RoamCommands
         throw new RoamException(ExitCode.Ready, step, targetHost.Name, $"timed out after {timeoutSeconds}s");
     }
 
-    private async Task<ArtifactSyncResult> SyncArtifactsAsync(string profileName, ResolvedProjectPaths paths, ResolvedPublishSettings publishSettings, HostResolution buildHost, HostResolution targetHost, DeploySpec deploy, StateStore state, CancellationToken cancellationToken)
+    private async Task<ArtifactSyncResult> SyncArtifactsAsync(string profileName, ResolvedProjectPaths paths, ResolvedPublishSettings publishSettings, HostResolution buildHost, HostResolution targetHost, DeploySpec deploy, StateStore state, string? workspaceRevision, CancellationToken cancellationToken)
     {
         var localPublishRoot = buildHost.IsLocal
             ? Path.GetFullPath(publishSettings.PublishDirectory, paths.ProjectDirectory)
-            : await MaterializeRemotePublishAsync(buildHost, publishSettings, paths, cancellationToken);
+            : MaterializeRemotePublish(buildHost, publishSettings, paths, workspaceRevision, cancellationToken);
 
         RoamLog.Event("sync.artifacts.roots", "artifact sync roots resolved", new Dictionary<string, object?>
         {
@@ -1325,33 +1407,119 @@ public sealed class RoamCommands
         }
     }
 
-    private async Task<string> MaterializeRemotePublishAsync(HostResolution buildHost, ResolvedPublishSettings publishSettings, ResolvedProjectPaths paths, CancellationToken cancellationToken)
+    private static string MaterializeRemotePublish(HostResolution buildHost, ResolvedPublishSettings publishSettings, ResolvedProjectPaths paths, string? workspaceRevision, CancellationToken cancellationToken)
     {
         var projectDirectoryRelative = Path.GetRelativePath(paths.WorkspaceRoot, paths.ProjectDirectory).Replace('\\', '/');
         var remotePublishRoot = CombineUnixPath(buildHost.Workspace!, CombineUnixPath(projectDirectoryRelative, publishSettings.PublishDirectory.TrimEnd('/')));
         var localTempRoot = Path.Combine(Path.GetTempPath(), $"roam-publish-{Guid.NewGuid():N}");
         Directory.CreateDirectory(localTempRoot);
 
-        await SftpDirectoryDownloader.DownloadDirectoryAsync(buildHost, remotePublishRoot, localTempRoot, cancellationToken);
-        return localTempRoot;
+        try
+        {
+            using var workspace = new SftpSyncTarget(buildHost, buildWorkspace: true);
+            workspace.DownloadDirectory(remotePublishRoot, localTempRoot, cancellationToken);
+
+            // Checked after the download, so it covers everything since sync-source. Another run that
+            // synced different source in between may have been compiled instead of this one.
+            var recorded = new SourceWorkspaceManifestStore(workspace, buildHost.Workspace!).Load();
+            if (workspaceRevision is not null && !SourceWorkspacePlan.IsUndisturbed(workspaceRevision, recorded))
+            {
+                throw new RoamException(ExitCode.Sync, "sync-artifacts", buildHost.Name, $"another roam run changed workspace '{buildHost.Workspace}' on {buildHost.Name} during this build, so its output was discarded; run again, or give each checkout its own 'workspace:'");
+            }
+
+            return localTempRoot;
+        }
+        catch (Exception ex)
+        {
+            Directory.Delete(localTempRoot, true);
+            throw ex is RoamException or OperationCanceledException
+                ? ex
+                : new RoamException(ExitCode.Sync, "sync-artifacts", buildHost.Name, ex.Message);
+        }
     }
 
-    private static async Task<IReadOnlyList<RemoteFileEntry>> GetTrackedFilesAsync(string workspaceRoot, CancellationToken cancellationToken)
-    {
-        var result = await ProcessRunner.RunBashAsync($"cd {ProcessRunner.ShellQuote(workspaceRoot)} && git ls-files -z", cancellationToken: cancellationToken);
-        result.EnsureSuccess("git ls-files failed");
+    // `~` is expanded once, before anything quotes the path or hands it to SFTP.
+    private async Task<HostResolution> ExpandWorkspaceAsync(HostResolution buildHost, CancellationToken cancellationToken)
+        => buildHost.IsLocal || !RemotePaths.IsHomeRelative(buildHost.Workspace)
+            ? buildHost
+            : buildHost with { Workspace = await ExpandHomeAsync(buildHost, buildHost.Workspace!, "workspace", cancellationToken) };
 
-        var files = result.StdOut.Split('\0', StringSplitOptions.RemoveEmptyEntries)
-            .Select(relative =>
+    private async Task<ProfileSpec> ExpandDeployPathAsync(ProfileSpec profile, HostResolution targetHost, CancellationToken cancellationToken)
+        => !RemotePaths.IsHomeRelative(profile.Deploy.Path)
+            ? profile
+            : profile with { Deploy = profile.Deploy with { Path = await ExpandHomeAsync(targetHost, profile.Deploy.Path, "deploy.path", cancellationToken) } };
+
+    private async Task<string> ExpandHomeAsync(HostResolution host, string path, string setting, CancellationToken cancellationToken)
+    {
+        // Both settings name a directory roam manages, and `roam uninstall` removes deploy.path.
+        if (RemotePaths.IsHomeItself(path))
+        {
+            throw new RoamException(ExitCode.Preflight, "preflight", host.Name, $"{setting} '{path}' is the home directory of '{host.User}' on {host.Name}; use a directory inside it");
+        }
+
+        if (host.IsLocal)
+        {
+            return RemotePaths.ExpandHome(path, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        }
+
+        var result = await RunSshAsync(host, IsWindowsHost(host) ? "Write-Output $env:USERPROFILE" : "printf '%s\\n' \"$HOME\"", cancellationToken);
+        var home = FirstMeaningfulLine(result.StdOut);
+        if (result.ExitCode != 0 || string.IsNullOrWhiteSpace(home))
+        {
+            throw new RoamException(ExitCode.Preflight, "preflight", host.Name, $"ssh to {host.Name} failed: {SshOutputLines.FirstMeaningful(result.StdErr, result.StdOut) ?? "could not read the home directory"}");
+        }
+
+        return RemotePaths.ExpandHome(path, home);
+    }
+
+    internal static async Task<IReadOnlyList<RemoteFileEntry>> GetTrackedFilesAsync(string workspaceRoot, CancellationToken cancellationToken)
+    {
+        var files = new List<RemoteFileEntry>();
+        foreach (var relative in await ListGitFilesAsync(workspaceRoot, ["ls-files", "-z"], cancellationToken))
+        {
+            var info = new FileInfo(Path.Combine(workspaceRoot, relative));
+            if (info.Exists)
             {
-                var fullPath = Path.Combine(workspaceRoot, relative);
-                var info = new FileInfo(fullPath);
-                return new RemoteFileEntry(relative.Replace('\\', '/'), info.Length, info.LastWriteTimeUtc);
-            })
+                files.Add(new RemoteFileEntry(relative, info.Length, info.LastWriteTimeUtc));
+            }
+            else if (Directory.Exists(info.FullName))
+            {
+                Console.Error.WriteLine($"  warning: '{relative}' is a submodule or a link to a directory and was not synced.");
+            }
+
+            // Otherwise the file is deleted here but still in the index. Leaving it out makes it
+            // stale on the build host, which removes it there too.
+        }
+
+        return files
+            .DistinctBy(entry => entry.RelativePath, StringComparer.Ordinal)
             .OrderBy(entry => entry.RelativePath, StringComparer.Ordinal)
             .ToArray();
+    }
 
-        return files;
+    // A new file that was never staged compiles locally and is silently absent from a remote build.
+    private static async Task WarnAboutUntrackedFilesAsync(string workspaceRoot, HostResolution buildHost, CancellationToken cancellationToken)
+    {
+        var untracked = await ListGitFilesAsync(workspaceRoot, ["ls-files", "--others", "--exclude-standard", "--exclude=.roam/", "-z"], cancellationToken);
+        if (untracked.Count > 0)
+        {
+            Console.Error.WriteLine($"  warning: {FormatUntrackedFiles(untracked)} not synced to {buildHost.Name}; run 'git add' to include.");
+        }
+    }
+
+    internal static string FormatUntrackedFiles(IReadOnlyList<string> untracked)
+    {
+        const int Shown = 5;
+        var names = string.Join(", ", untracked.Take(Shown));
+        var more = untracked.Count > Shown ? $", and {untracked.Count - Shown} more" : "";
+        return $"{untracked.Count} untracked {(untracked.Count == 1 ? "file" : "files")} ({names}{more})";
+    }
+
+    private static async Task<IReadOnlyList<string>> ListGitFilesAsync(string workspaceRoot, IReadOnlyList<string> arguments, CancellationToken cancellationToken)
+    {
+        var result = await ProcessRunner.RunProcessAsync("git", ["-C", workspaceRoot, .. arguments], cancellationToken: cancellationToken);
+        result.EnsureSuccess("git ls-files failed");
+        return result.StdOut.Split('\0', StringSplitOptions.RemoveEmptyEntries);
     }
 
     // Runs a command on a remote host via `ssh` with argv-passed arguments, so no local shell (bash
@@ -1483,16 +1651,11 @@ public sealed class RoamCommands
     private static string GetVersion()
         => VersionInfo.Current;
 
-    // Thin wrappers over the SshOutputLines pure core (the single source of truth for line
-    // selection, shared with SshHostResolver/SyncEngine). Both strip benign ssh noise first so a
-    // routine warning never masks the real failure (charles8051/roam#7). FirstMeaningfulLine takes
-    // the first meaningful line; BestErrorLine prefers an error-marked line over banner output and
-    // falls back to the last meaningful line.
+    // Thin wrapper over the SshOutputLines pure core for a single stream. A step that reports a
+    // failure passes both streams to SshOutputLines.BestError instead, so ssh noise on stderr cannot
+    // hide the error on stdout.
     private static string? FirstMeaningfulLine(string text)
         => SshOutputLines.FirstMeaningful(text);
-
-    private static string? BestErrorLine(string text)
-        => SshOutputLines.BestError(text);
 
     private static string BuildProbeCommand(HostResolution host)
         => IsWindowsHost(host) ? "exit 0" : "true";

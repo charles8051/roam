@@ -48,8 +48,12 @@ either upgrade `roam` or `rm -rf .roam/` to start fresh.
 ## `manifests/<profile>/source.json`
 
 The record of what was last synced from source to build for this
-profile. Used by the sync engine to decide which files need
-re-transfer on the next run.
+profile. It is a local copy for diagnostics. The sync engine diffs
+against the record kept in the build workspace itself,
+`<workspace>/.roam/source-manifest.json`, because other checkouts and
+profiles can sync to the same workspace. This file is consulted only when
+the workspace has no record of its own, as after an upgrade from 0.7.0 or
+earlier; then it says which files roam owns, and every file is sent once.
 
 ```json
 {
@@ -304,11 +308,10 @@ who is converting from a different tool.
 `roam` treats manifests as an *opportunistic* cache, never a
 correctness gate:
 
-- `sync-source` consults `source.json` to skip files with matching
-  size+mtime; any file whose metadata mismatches is re-transferred.
-- `sync-artifacts` consults `artifacts.json` the same way and uses
-  the list of entries to decide which target files are safe to
-  delete.
+- `sync-source` consults the record in the build workspace to skip
+  files with a matching content hash; any other file is re-transferred.
+- `sync-artifacts` consults `artifacts.json` the same way. Both use
+  the list of entries to decide which files are safe to delete.
 - `publish` consults `publish.json` and skips when the fingerprint
   matches the current workspace AND the publish output is still on
   disk. Local-build profiles only; remote-build profiles always
@@ -342,6 +345,12 @@ manifest that recorded "all 250 files are present" after only 120 had
 been uploaded would cause the next run to skip the missing 130 — a
 permanently-broken deploy that looks warm. Refusing to advance the
 manifest on failure makes that unrepresentable.
+
+The record in the build workspace is stricter still. It is rewritten
+before the first change, with no hash for any file about to change, and
+again when the sync completes. An interrupted sync therefore leaves a
+record that re-sends those files and still owns the stale ones, whichever
+checkout runs next.
 
 **Convergence on the next run.** Because the manifest was not advanced,
 the next `roam run` re-diffs the current source against the *last

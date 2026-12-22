@@ -293,7 +293,7 @@ same records now.
 | `csproj` / `solution` | the single `.csproj` under the roamfile directory, ignoring `bin/` and `obj/`. More than one is a `config` error naming the candidates |
 | `hosts` | a single synthesized host named `local`: `ssh: localhost`, the current user, the roamfile's directory as `workspace`, and the controller's OS |
 | host body | empty is legal. `ssh:` falls back to the host key; `user`, `port`, and `identity-file` to `ssh -G` |
-| `hosts.<name>.workspace` | the roamfile's directory for a host used as `source`; `~/.roam/src/<project>` for any other host |
+| `hosts.<name>.workspace` | the roamfile's directory for a host used as `source`; `~/.roam/src/<project>-<hash>` for any other host, one per checkout |
 | `source` | the only defined host, or `local` when a host has that name. With several hosts and no `local`, a `config` error |
 | `build`, `target` | `source` |
 | `publish` | a synthesized block when the profile names neither `publish` nor `publish-profile` |
@@ -592,14 +592,15 @@ with `pipeTransport` pointing at the profile's `target` host:
     "quoteArgs": true
   },
   "sourceFileMap": {
-    "/_/": "/home/dev/src/kiosk-ui"
+    "/home/dev/build/kiosk-ui/src/KioskUi": "/home/dev/src/kiosk-ui/src/KioskUi",
+    "/_/": "/home/dev/src/kiosk-ui/"
   },
   "justMyCode": true
 }
 ```
 
-The `sourceFileMap` value is the **absolute path** of the source
-host's workspace, resolved by `roam attach` at emit time. It is not a
+The `sourceFileMap` values are **absolute paths** in the source
+host's workspace, resolved by `roam attach` at emit time. They are not a
 VSCode variable like `${workspaceFolder}` — see
 [`paths.md`](paths.md) for why.
 

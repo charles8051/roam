@@ -13,7 +13,8 @@ public static class DebuggerEmitter
         string remoteProjectDirectory,
         HostResolution targetHost,
         DebugSpec debug,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool remoteBuild = false)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
 
@@ -63,16 +64,29 @@ public static class DebuggerEmitter
                 ["pipeCwd"] = NormalizePath(localSourceRoot),
                 ["quoteArgs"] = true,
             },
-            ["sourceFileMap"] = new JsonObject
-            {
-                [NormalizePath(remoteProjectDirectory)] = NormalizePath(localProjectDirectory),
-            },
+            ["sourceFileMap"] = BuildSourceFileMap(localSourceRoot, localProjectDirectory, remoteProjectDirectory, remoteBuild),
         });
 
         root["configurations"] = retained;
 
         var json = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
         await File.WriteAllTextAsync(outputPath, json + Environment.NewLine, cancellationToken);
+    }
+
+    // A remote build runs with ContinuousIntegrationBuild, which records sources as `/_/...` when the
+    // build host has git metadata and as real workspace paths when it does not. Map both.
+    private static JsonObject BuildSourceFileMap(string localSourceRoot, string localProjectDirectory, string remoteProjectDirectory, bool remoteBuild)
+    {
+        var map = new JsonObject
+        {
+            [NormalizePath(remoteProjectDirectory)] = NormalizePath(localProjectDirectory),
+        };
+        if (remoteBuild)
+        {
+            map["/_/"] = NormalizePath(localSourceRoot).TrimEnd('/') + "/";
+        }
+
+        return map;
     }
 
     // pipeTransport runs ssh from the VSCode source host. Build a full arg list so

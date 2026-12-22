@@ -176,19 +176,42 @@ Why include-only instead of `.gitignore`-based exclusion:
   proportional to source size, not total workspace size.
 
 Untracked-but-not-ignored files (e.g., a new `.cs` file you haven't
-`git add`ed yet) are **not synced** by default. This is a feature:
-the build host sees exactly what git sees. If you want the build to
-include a new file, stage it (`git add`). For workflows where this
-is too strict, `roam` can optionally include untracked-but-not-
-ignored files (the equivalent of `git ls-files --others
---exclude-standard`), controlled by a per-profile flag:
+`git add`ed yet) are **not synced**. The build host sees exactly what
+git sees. Such a file compiles locally and is missing remotely, so
+`sync-source` prints a warning that names it. Stage the file to include
+it. A tracked file deleted from disk is removed from the build host
+whether or not the deletion is staged.
 
-```yaml
-profiles:
-  kiosk:
-    source-sync:
-      include-untracked: true   # default: false
-```
+### The build workspace
+
+The build host's workspace is where the source is compiled, and it can
+outlive or be shared by several checkouts. Four rules keep a remote build
+from compiling anything but the source it was given:
+
+- **The workspace records its own contents** in
+  `<workspace>/.roam/source-manifest.json`. `sync-source` diffs against
+  that record, so it is right even when another checkout synced there
+  last. The default workspace is separate per checkout anyway:
+  `~/.roam/src/<project>-<hash>`, hashed from the source machine name and
+  the roamfile's directory.
+- **Uploaded source files take the build host's clock**, not the source
+  file's mtime. MSBuild skips a project whose inputs are older than its
+  outputs, and a changed file can carry an mtime older than the last
+  build. Unchanged files are not re-uploaded, so builds stay incremental.
+- **Runs that share a workspace take turns**, from `sync-source` until the
+  publish output is downloaded. The lock is an `flock` held over an ssh
+  connection, so a run that dies releases it. A build host without `flock`
+  (macOS, Windows) gets no lock. There, a run whose workspace changed
+  during the build discards its output and fails.
+- **Commits and tags are copied too**, into a `.git` that roam creates in
+  the workspace. Tools that read git, such as MinVer and SourceLink, then
+  give the same answers as a local build. This needs git on the build host
+  and a roamfile at the repository root; otherwise roam warns and builds
+  without it. roam never touches a `.git` it did not create, and strips
+  credentials from the origin URL. Windows build hosts are not covered.
+
+`~` in `workspace` and `deploy.path` is expanded to the remote user's home.
+Naming the home directory itself is an error.
 
 ### Deferred to v1: `mode: git`
 
@@ -404,7 +427,8 @@ workspace:
     "debuggerPath": "/home/kiosk/vsdbg/vsdbg"
   },
   "sourceFileMap": {
-    "/_/": "/home/dev/src/kiosk-ui"
+    "/home/dev/build/kiosk-ui/src/KioskUi": "/home/dev/src/kiosk-ui/src/KioskUi",
+    "/_/": "/home/dev/src/kiosk-ui/"
   }
 }
 ```
@@ -425,7 +449,10 @@ which OS the editor runs on. The developer doesn't see the
 translation; it Just Works.
 
 `roam attach` emits the `sourceFileMap` automatically based on the
-source host's workspace path. The user doesn't configure it.
+source host's workspace path. The user doesn't configure it. The `/_/`
+entry is emitted when source and build are different hosts. The other
+entry covers PDBs that kept real paths, which happens when the build
+host has no git metadata.
 
 ## Putting it all together: a worked example
 
@@ -550,9 +577,8 @@ it is not a second build cache.
 4. **Edge cases in the `git ls-files` sync scope.** The default
    sync scope is git-tracked files only. Open questions: should
    `roam` also sync submodule contents automatically? What about
-   files produced by source generators that are checked in? The
-   `include-untracked` flag covers the common case of new files
-   not yet staged; exotic cases can be addressed per-profile.
+   files produced by source generators that are checked in? New
+   files not yet staged are reported with a warning.
 5. **`Directory.Build.props` injection vs. recommendation.**
    Resolved for v0: `roam init` prints the snippet and leaves the
    edit to the user. `roam run` warns once per invocation when

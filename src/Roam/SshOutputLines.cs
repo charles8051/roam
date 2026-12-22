@@ -66,8 +66,7 @@ internal static class SshOutputLines
 
         foreach (var line in meaningful)
         {
-            if (line.StartsWith("Failed", StringComparison.OrdinalIgnoreCase)
-                || ErrorMarkers.Any(marker => line.Contains(marker, StringComparison.OrdinalIgnoreCase)))
+            if (IsMarkedAsError(line))
             {
                 return line;
             }
@@ -75,6 +74,35 @@ internal static class SshOutputLines
 
         return meaningful[^1];
     }
+
+    // The two-stream form every step should use. `BestError(stderr) ?? BestError(stdout)` looks
+    // equivalent and is not: a stderr holding only ssh noise still returns that noise, so stdout,
+    // where dotnet writes compile errors, was never read. Noise is a last resort across both
+    // streams, and a line marked as an error in either stream beats an unmarked one.
+    internal static string? BestError(string? stdErr, string? stdOut)
+    {
+        var err = Meaningful(stdErr);
+        var output = Meaningful(stdOut);
+        return err.FirstOrDefault(IsMarkedAsError)
+            ?? output.FirstOrDefault(IsMarkedAsError)
+            ?? err.LastOrDefault()
+            ?? output.LastOrDefault()
+            ?? BestError(stdErr)
+            ?? BestError(stdOut);
+    }
+
+    internal static string? FirstMeaningful(string? stdErr, string? stdOut)
+        => Meaningful(stdErr).FirstOrDefault()
+            ?? Meaningful(stdOut).FirstOrDefault()
+            ?? FirstMeaningful(stdErr)
+            ?? FirstMeaningful(stdOut);
+
+    private static string[] Meaningful(string? text)
+        => SplitLines(text).Where(line => !IsBenignSshNoise(line)).ToArray();
+
+    private static bool IsMarkedAsError(string line)
+        => line.StartsWith("Failed", StringComparison.OrdinalIgnoreCase)
+            || ErrorMarkers.Any(marker => line.Contains(marker, StringComparison.OrdinalIgnoreCase));
 
     // True for lines OpenSSH emits as routine diagnostics over a non-interactive channel. These are
     // never the reason a command failed; an exit != 0 always has a more specific cause deeper in

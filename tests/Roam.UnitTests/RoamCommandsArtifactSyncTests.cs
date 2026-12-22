@@ -65,6 +65,7 @@ public sealed class RoamCommandsArtifactSyncTests
                     new HostResolution("local-target", "localhost", Environment.UserName, 22, null, [], null, null, "linux", true),
                     new DeploySpec(deployDirectory, true, null, null, null, 30, 250, false),
                     state,
+                    null,
                     CancellationToken.None
                 ])!;
 

@@ -309,7 +309,7 @@ public static class ConfigLoader
     }
 
     // A roam-owned deploy directory. Local targets land beside the workspace (what `roam init`
-    // scaffolds); remote targets land under the deploying user's home, which SyncEngine expands.
+    // scaffolds); remote targets land under the deploying user's home, expanded by RemotePaths.
     private static string DefaultDeployPath(string workspaceRoot, string projectName, bool targetIsLocal)
         => targetIsLocal
             ? $"{ToYamlPath(workspaceRoot).TrimEnd('/')}/.roam-dev"
@@ -317,7 +317,7 @@ public static class ConfigLoader
 
     // A build host needs a workspace to sync source into; SyncSourceAsync dereferences it
     // unconditionally. The source host is the controller, so its workspace is the workspace root;
-    // every other host gets a roam-owned directory under the remote user's home.
+    // every other host gets a roam-owned directory, one per checkout, under the remote user's home.
     private static void ApplyWorkspaceDefaults(
         IDictionary<string, HostSpec> hosts,
         IReadOnlyDictionary<string, ProfileSpec> profiles,
@@ -337,7 +337,7 @@ public static class ConfigLoader
             {
                 Workspace = sourceHosts.Contains(name)
                     ? ToYamlPath(workspaceRoot)
-                    : $"~/.roam/src/{projectName}",
+                    : RemotePaths.DefaultBuildWorkspace(projectName, Environment.MachineName, workspaceRoot),
             };
         }
     }

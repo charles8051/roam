@@ -271,7 +271,10 @@ public sealed record SyncManifest(
     bool FlattenPublish,
     string? GitHead,
     string CompletedUtc,
-    IReadOnlyList<ManifestEntry> Entries);
+    IReadOnlyList<ManifestEntry> Entries,
+    // Build workspaces only: names one state of the workspace, and the git metadata copied with it.
+    string? Revision = null,
+    string? GitMetadata = null);
 
 public sealed record PublishManifest(
     int Schema,
