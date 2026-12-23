@@ -22,7 +22,7 @@ roam --version                        Print the tool version.
 
 ## Shared global flags
 
-These apply to every subcommand. See [`logging.md`](logging.md) and
+These apply to every subcommand and are accepted before or after it. See [`logging.md`](logging.md) and
 [`exit-codes.md`](exit-codes.md) for behavior.
 
 | Flag                 | Meaning                                                    |

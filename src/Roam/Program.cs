@@ -81,7 +81,8 @@ internal static class CliProgram
         }
     }
 
-    private static ParsedCommand Parse(string[] args, out CliOptions cli)
+    // Global flags are accepted before and after the command.
+    internal static ParsedCommand Parse(string[] args, out CliOptions cli)
     {
         if (args.Length == 0 || args[0] is "--help" or "-h")
         {
@@ -95,54 +96,17 @@ internal static class CliProgram
             Environment.Exit(0);
         }
 
-        string? roamfile = null;
-        string? logFile = null;
-        var verbose = false;
-        var quiet = false;
-        var noColor = false;
+        var globals = new CliOptions(null, false, false, null, false);
         var index = 0;
 
-        while (index < args.Length)
+        while (index < args.Length && TryReadGlobalFlag(args, ref index, ref globals))
         {
-            switch (args[index])
-            {
-                case "-f":
-                case "--roamfile":
-                    roamfile = RequireValue(args, ref index, args[index]);
-                    index++;
-                    continue;
-                case "-v":
-                case "--verbose":
-                    verbose = true;
-                    index++;
-                    continue;
-                case "-q":
-                case "--quiet":
-                    quiet = true;
-                    index++;
-                    continue;
-                case "--log-file":
-                    logFile = RequireValue(args, ref index, args[index]);
-                    index++;
-                    continue;
-                case "--no-color":
-                    noColor = true;
-                    index++;
-                    continue;
-            }
-
-            break;
+            index++;
         }
-
-        if (verbose && quiet)
-        {
-            throw new RoamException(ExitCode.Usage, "parse", "local", "-v/--verbose and -q/--quiet are mutually exclusive");
-        }
-
-        cli = new CliOptions(roamfile, verbose, quiet, logFile, noColor);
 
         if (index >= args.Length)
         {
+            RejectVerboseWithQuiet(globals);
             PrintTopLevelHelp();
             Environment.Exit(0);
         }
@@ -156,7 +120,47 @@ internal static class CliProgram
             Environment.Exit(0);
         }
 
-        return ParsedCommand.Parse(commandName, remaining);
+        var command = ParsedCommand.Parse(commandName, remaining, ref globals);
+        RejectVerboseWithQuiet(globals);
+        cli = globals;
+        return command;
+    }
+
+    // Reads the global flag at args[index], if there is one. A flag with a value
+    // leaves index on the value.
+    private static bool TryReadGlobalFlag(string[] args, ref int index, ref CliOptions cli)
+    {
+        switch (args[index])
+        {
+            case "-f":
+            case "--roamfile":
+                cli = cli with { RoamfilePath = RequireValue(args, ref index, args[index]) };
+                return true;
+            case "-v":
+            case "--verbose":
+                cli = cli with { Verbose = true };
+                return true;
+            case "-q":
+            case "--quiet":
+                cli = cli with { Quiet = true };
+                return true;
+            case "--log-file":
+                cli = cli with { LogFile = RequireValue(args, ref index, args[index]) };
+                return true;
+            case "--no-color":
+                cli = cli with { NoColor = true };
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static void RejectVerboseWithQuiet(CliOptions cli)
+    {
+        if (cli.Verbose && cli.Quiet)
+        {
+            throw new RoamException(ExitCode.Usage, "parse", "local", "-v/--verbose and -q/--quiet are mutually exclusive");
+        }
     }
 
     private static string RequireValue(string[] args, ref int index, string option)
@@ -275,7 +279,7 @@ internal static class CliProgram
         }
     }
 
-    private sealed class ParsedCommand
+    internal sealed class ParsedCommand
     {
         private ParsedCommand(string name, List<string> arguments, Dictionary<string, string?> options, HashSet<string> flags)
         {
@@ -293,7 +297,7 @@ internal static class CliProgram
 
         public HashSet<string> Flags { get; }
 
-        public static ParsedCommand Parse(string name, string[] args)
+        public static ParsedCommand Parse(string name, string[] args, ref CliOptions cli)
         {
             var arguments = new List<string>();
             var options = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
@@ -301,6 +305,13 @@ internal static class CliProgram
 
             for (var index = 0; index < args.Length; index++)
             {
+                // Checked here, not in a separate pass, so that a subcommand
+                // option's value (--since -1h) is never read as a global flag.
+                if (TryReadGlobalFlag(args, ref index, ref cli))
+                {
+                    continue;
+                }
+
                 var arg = args[index];
                 switch (arg)
                 {
