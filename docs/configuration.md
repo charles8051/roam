@@ -536,7 +536,8 @@ profiles:
 One-shot mode runs `command` on the target host in the foreground, applies
 the merged launch-profile and `env:` variables, waits for completion, and
 fails the deploy if the command exits with a code not listed in
-`success-exit-codes` or exceeds `timeout`.
+`success-exit-codes` or exceeds `timeout`. The command's output is printed
+as it arrives ([`logging.md`](logging.md#one-shot-command-output)).
 
 Use `run.mode: service` when you want new-style keys without legacy
 `deploy.start`/`deploy.ready` names:

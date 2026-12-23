@@ -54,6 +54,13 @@ Format:
 This format is a *stable* part of the v0 contract — the test harness
 parses it to assert step ordering and coincidence collapse.
 
+## One-shot command output
+
+A `run.mode: one-shot` command's output is printed line by line while it
+runs, before the step line. Its stdout goes to stdout and its stderr to
+stderr, with no prefix. Warnings that `ssh` itself writes are left out.
+`-q` suppresses both streams.
+
 ## Verbosity flags
 
 | Flag            | Effect                                                           |
@@ -208,7 +215,8 @@ flatter `ts` / `level` / `step` schema is part of the *target* M.E.L. model
   enough for first implementation.
 - Per-step log colorization beyond pass/fail.
 - Remote log streaming while the remote command runs. v0 buffers
-  remote output and emits it at step completion.
+  remote output and emits it at step completion. The one-shot `run`
+  step is the exception (see "One-shot command output").
 - `--log-format=text|json` on stdout. Stdout is always text; JSON goes
   to `--log-file`.
 - `System.Diagnostics.Metrics` / OpenTelemetry. Deferred entirely for v0 — a

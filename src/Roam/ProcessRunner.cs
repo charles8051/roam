@@ -3,6 +3,9 @@ using System.Text;
 
 namespace Roam;
 
+// Per-line observers for a child process's output while it is still running.
+public sealed record OutputEcho(Action<string> StdOut, Action<string> StdErr);
+
 public static class ProcessRunner
 {
     public static async Task<ProcessResult> RunAsync(
@@ -30,7 +33,8 @@ public static class ProcessRunner
         string script,
         string? workingDirectory = null,
         IDictionary<string, string?>? environment = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        OutputEcho? echo = null)
     {
         ProcessStartInfo startInfo;
         if (OperatingSystem.IsWindows())
@@ -71,7 +75,7 @@ public static class ProcessRunner
         }
 
         ApplyProcessOptions(startInfo, workingDirectory, environment);
-        return await ExecuteAsync(startInfo, cancellationToken);
+        return await ExecuteAsync(startInfo, cancellationToken, echo);
     }
 
     // Runs a process with arguments passed as a literal argv list (ArgumentList), so no local shell
@@ -84,7 +88,8 @@ public static class ProcessRunner
         IReadOnlyList<string> arguments,
         string? workingDirectory = null,
         IDictionary<string, string?>? environment = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        OutputEcho? echo = null)
     {
         var startInfo = new ProcessStartInfo(fileName)
         {
@@ -101,7 +106,7 @@ public static class ProcessRunner
         }
 
         ApplyProcessOptions(startInfo, workingDirectory, environment);
-        return await ExecuteAsync(startInfo, cancellationToken);
+        return await ExecuteAsync(startInfo, cancellationToken, echo);
     }
 
     public static string ShellQuote(string value)
@@ -142,7 +147,7 @@ public static class ProcessRunner
         }
     }
 
-    private static async Task<ProcessResult> ExecuteAsync(ProcessStartInfo startInfo, CancellationToken cancellationToken)
+    private static async Task<ProcessResult> ExecuteAsync(ProcessStartInfo startInfo, CancellationToken cancellationToken, OutputEcho? echo = null)
     {
         var started = Environment.TickCount64;
         RoamLog.Event("process.start", "process starting", new Dictionary<string, object?>
@@ -158,8 +163,8 @@ public static class ProcessRunner
             throw new InvalidOperationException($"Failed to start process '{startInfo.FileName}'.");
         }
 
-        var stdOutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var stdErrTask = process.StandardError.ReadToEndAsync(cancellationToken);
+        var stdOutTask = ReadStreamAsync(process.StandardOutput, echo?.StdOut, cancellationToken);
+        var stdErrTask = ReadStreamAsync(process.StandardError, echo?.StdErr, cancellationToken);
 
         try
         {
@@ -194,6 +199,25 @@ public static class ProcessRunner
             ["stderrFirstLine"] = FirstLine(stdErr),
         });
         return new ProcessResult(process.ExitCode, stdOut, stdErr);
+    }
+
+    // With an echo, each line is handed over as it arrives and the captured text is rebuilt with
+    // "\n" endings. Without one the stream is captured byte-for-byte.
+    private static async Task<string> ReadStreamAsync(StreamReader reader, Action<string>? onLine, CancellationToken cancellationToken)
+    {
+        if (onLine is null)
+        {
+            return await reader.ReadToEndAsync(cancellationToken);
+        }
+
+        var captured = new StringBuilder();
+        while (await reader.ReadLineAsync(cancellationToken) is { } line)
+        {
+            captured.Append(line).Append('\n');
+            onLine(line);
+        }
+
+        return captured.ToString();
     }
 
     private static string? FirstLine(string text)
