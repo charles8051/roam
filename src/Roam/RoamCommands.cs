@@ -385,7 +385,7 @@ public sealed class RoamCommands
             {
                 var runStopwatch = Stopwatch.StartNew();
                 RoamLog.Event("step.start", "run starting", new Dictionary<string, object?> { ["step"] = "run", ["host"] = targetHost.Name, ["mode"] = "one-shot" });
-                var runStatus = await ExecuteOneShotAsync(targetHost, profile, launchProfile, cancellationToken);
+                var runStatus = await ExecuteOneShotAsync(targetHost, profile, launchProfile, cli.Quiet, cancellationToken);
                 runStopwatch.Stop();
                 PrintStep(5, 5, "run", targetHost.Name, runStopwatch.Elapsed, false, cli.Quiet);
                 steps.Add(new StepResult("run", targetHost.Name, runStopwatch.ElapsedMilliseconds, runStatus));
@@ -1222,7 +1222,7 @@ public sealed class RoamCommands
         }
     }
 
-    private async Task<string> ExecuteOneShotAsync(HostResolution targetHost, ProfileSpec profile, LaunchProfileInfo launchProfile, CancellationToken cancellationToken)
+    private async Task<string> ExecuteOneShotAsync(HostResolution targetHost, ProfileSpec profile, LaunchProfileInfo launchProfile, bool quiet, CancellationToken cancellationToken)
     {
         var env = new Dictionary<string, string>(launchProfile.EnvironmentVariables, StringComparer.OrdinalIgnoreCase);
         foreach (var pair in profile.Env)
@@ -1242,12 +1242,25 @@ public sealed class RoamCommands
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(profile.Run.TimeoutSeconds));
 
+        // The command's own output is the point of a one-shot run, so it streams to the terminal.
+        var echo = quiet
+            ? null
+            : new OutputEcho(
+                Console.Out.WriteLine,
+                line =>
+                {
+                    if (targetHost.IsLocal || !SshOutputLines.IsSshDiagnostic(line))
+                    {
+                        Console.Error.WriteLine(line);
+                    }
+                });
+
         ProcessResult result;
         try
         {
             result = targetHost.IsLocal
-                ? await ProcessRunner.RunBashAsync(command, cancellationToken: timeout.Token)
-                : await RunSshAsync(targetHost, command, timeout.Token);
+                ? await ProcessRunner.RunBashAsync(command, cancellationToken: timeout.Token, echo: echo)
+                : await RunSshAsync(targetHost, command, timeout.Token, echo);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -1517,8 +1530,8 @@ public sealed class RoamCommands
     // Runs a command on a remote host via `ssh` with argv-passed arguments, so no local shell (bash
     // or pwsh) re-parses the payload — the SSH-command counterpart to RunBashAsync for local
     // commands, and the fix for the Windows-controller transport quoting bug.
-    private Task<ProcessResult> RunSshAsync(HostResolution host, string command, CancellationToken cancellationToken)
-        => ProcessRunner.RunProcessAsync("ssh", _ssh.BuildSshArgs(host, command), cancellationToken: cancellationToken);
+    private Task<ProcessResult> RunSshAsync(HostResolution host, string command, CancellationToken cancellationToken, OutputEcho? echo = null)
+        => ProcessRunner.RunProcessAsync("ssh", _ssh.BuildSshArgs(host, command), cancellationToken: cancellationToken, echo: echo);
 
     // Drives a shell command on a remote host through the same OS-aware SSH wrapping the rest of
     // the pipeline uses. Handed to SftpSyncTarget so the archive transport can run a remote tar.

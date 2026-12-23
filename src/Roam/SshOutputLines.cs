@@ -151,6 +151,11 @@ internal static class SshOutputLines
             || Has(trimmed, "openssh.com/pq.html");
     }
 
+    // A warning from ssh itself. Unlike IsBenignSshNoise, a blank line is not one: echoed program
+    // output keeps its blank lines.
+    internal static bool IsSshDiagnostic(string line)
+        => !string.IsNullOrWhiteSpace(line) && IsBenignSshNoise(line);
+
     private static bool Has(string line, string needle)
         => line.Contains(needle, StringComparison.OrdinalIgnoreCase);
 
